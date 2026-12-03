@@ -1242,7 +1242,7 @@ mod tests {
             result,
             Err(wasmtime_wasi_http::Error::InternalError(_))
         ));
-        assert_eq!(recorder.0.lock().unwrap().len(), 1);
+        assert_eq!(recorder.requests.lock().unwrap().len(), 1);
 
         released.store(true, std::sync::atomic::Ordering::SeqCst);
         let result = send(&mut ctx).await;
@@ -1251,7 +1251,7 @@ mod tests {
             Err(wasmtime_wasi_http::Error::HttpRequestDenied)
         ));
         assert_eq!(
-            recorder.0.lock().unwrap().len(),
+            recorder.requests.lock().unwrap().len(),
             1,
             "a released run's request must not reach the handler"
         );
@@ -1278,7 +1278,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct LoopbackGrantRecorder(std::sync::Mutex<Vec<Vec<AllowedHost>>>);
+    struct LoopbackGrantRecorder {
+        egress_gate: std::sync::OnceLock<crate::host::egress_policy::EgressAddressGate>,
+        requests: std::sync::Mutex<Vec<Vec<AllowedHost>>>,
+    }
 
     struct LoopbackGrantHost(Arc<LoopbackGrantRecorder>);
 
@@ -1310,7 +1313,12 @@ mod tests {
     }
 
     impl crate::host::http::HostEgress for LoopbackGrantRecorder {
-        fn install_egress_gate(&self, _: crate::host::egress_policy::EgressAddressGate) {}
+        fn install_egress_gate(&self, gate: crate::host::egress_policy::EgressAddressGate) {
+            assert!(
+                self.egress_gate.set(gate).is_ok(),
+                "egress gate was already installed"
+            );
+        }
 
         fn install_workload_credentials(
             &self,
@@ -1360,7 +1368,7 @@ mod tests {
             _: crate::host::http::RequestIoFuture,
             allowed_hosts: &[AllowedHost],
         ) -> crate::host::http::SendFuture {
-            self.0.lock().unwrap().push(allowed_hosts.to_vec());
+            self.requests.lock().unwrap().push(allowed_hosts.to_vec());
             Box::new(async {
                 Err(wasmtime_wasi_http::Error::InternalError(Some(
                     "recorded request".into(),
@@ -1392,6 +1400,10 @@ mod tests {
             .with_engine(engine)
             .with_http_handler(Arc::new(LoopbackGrantHost(Arc::clone(&recorder))))
             .build()?;
+        assert!(
+            recorder.egress_gate.get().is_some(),
+            "host did not install the egress gate"
+        );
         for (entry, uri, permitted) in [
             (
                 Some("https://host.wasmcloud.internal:3000"),
@@ -1463,7 +1475,7 @@ mod tests {
                 .with_allowed_hosts(allowed_hosts)
                 .with_host(&host.host_ref())
                 .build();
-            let before = recorder.0.lock().unwrap().len();
+            let before = recorder.requests.lock().unwrap().len();
             let request = hyper::Request::builder()
                 .uri(uri)
                 .body(wasmtime_wasi_http::WasiBody::default())?;
@@ -1473,7 +1485,7 @@ mod tests {
                 Box::new(async { Ok(()) }),
             ))
             .await;
-            let records = recorder.0.lock().unwrap();
+            let records = recorder.requests.lock().unwrap();
             if !permitted {
                 assert!(
                     matches!(result, Err(wasmtime_wasi_http::Error::HttpRequestDenied)),

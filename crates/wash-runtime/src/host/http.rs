@@ -2413,7 +2413,8 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
     /// All values of these headers are stripped before ingress routing unless
     /// the peer passes [`Self::trusted_gateway`]. The same policy applies to
     /// request trailers delivered to workloads. Local dispatch between
-    /// co-located workloads always strips these names.
+    /// co-located workloads always strips these names. The builder rejects
+    /// `Host`, which ingress needs for HTTP authority validation.
     pub fn protected_gateway_headers(
         mut self,
         headers: impl IntoIterator<Item = HeaderName>,
@@ -2478,6 +2479,10 @@ impl<T: Router, O: OutgoingHandler> IngressBuilder<T, O> {
 
     /// Bind to the address and build the [`Ingress`].
     pub async fn build(self) -> anyhow::Result<Ingress<T, O>> {
+        anyhow::ensure!(
+            !self.gateway_headers.names.contains(&hyper::header::HOST),
+            "host cannot be a protected gateway header because ingress uses it to validate request authority"
+        );
         crate::init_crypto();
         let tls = match self.tls {
             Some(config) => Some(IngressTls::load(config).await?),
@@ -7573,6 +7578,23 @@ mod tests {
                     .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_cannot_be_configured_as_a_protected_gateway_header() -> anyhow::Result<()> {
+        let result = Ingress::builder(DevRouter::default(), "127.0.0.1:0".parse()?)
+            .protected_gateway_headers([hyper::header::HOST])
+            .build()
+            .await;
+        let error = result
+            .err()
+            .context("expected Host protection to be rejected")?;
+        assert!(
+            error
+                .to_string()
+                .contains("host cannot be a protected gateway header")
+        );
         Ok(())
     }
 

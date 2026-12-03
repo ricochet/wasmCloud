@@ -53,6 +53,7 @@ The runtime gateway currently connects to workload hosts over plain HTTP.
 By default, the host strips `X-Workload-Id` before routing unless the listener verified the peer's client certificate.
 Use `IngressBuilder::trusted_gateway` to authorize a specific gateway, for example by matching its verified leaf certificate.
 Use `IngressBuilder::protected_gateway_headers` to apply the same check to additional headers, such as a custom routing header.
+The builder rejects `Host` because ingress needs it to validate request authority.
 The gateway must replace client-supplied values for every protected header it sends.
 The same policy filters request trailers delivered to workloads.
 The host always strips protected header and trailer fields from local-routing requests between workloads.
