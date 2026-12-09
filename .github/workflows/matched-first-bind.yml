@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ricochet/wasmCloud
-          ref: f783456ecea419bbbe346bc313dd0c861d7334a2
+          ref: 3c91cbc73007c3d474ee21fc33c1dfa0cf3d56ca
           path: pr
           persist-credentials: false
       - name: Set up native profiler and compiler
