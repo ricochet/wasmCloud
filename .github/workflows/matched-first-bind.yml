@@ -1,0 +1,46 @@
+name: Matched first plugin bind
+on:
+  push:
+    branches: [codex/pr6085-matched-first-bind]
+permissions: {}
+jobs:
+  compare:
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: wasmCloud/wasmCloud
+          ref: 4184b1982916d8c58f3b2632e5bcee1722b79e72
+          path: main
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ricochet/wasmCloud
+          ref: f783456ecea419bbbe346bc313dd0c861d7334a2
+          path: pr
+          persist-credentials: false
+      - name: Set up native profiler and compiler
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y valgrind libclang-dev pkg-config
+          rustup toolchain install 1.100.0 --profile minimal
+          cargo install --locked gungraun-runner --version 0.20.0
+      - name: Compare startup and first bind
+        run: bash compare.sh
+      - name: Retain raw instruction profiles
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: first-bind-callgrind
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
