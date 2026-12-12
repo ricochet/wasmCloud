@@ -2211,7 +2211,7 @@ fn bind_identity(
     owner: Option<&crate::types::WorkloadOwner>,
     mut identity: types::v2::WorkloadIdentity,
 ) -> Result<(), String> {
-    use crate::host::trust_bundle::SpiffePeer;
+    use crate::host::trust_bundle::{SpiffePeer, TrustDomain};
     use crate::host::workload_identity::{IdentityGrant, MtlsDestination, SchedulingLease};
     let lease = zeroize::Zeroizing::new(std::mem::take(&mut identity.scheduling_lease));
     if host.workload_credentials().is_none() {
@@ -2238,6 +2238,19 @@ fn bind_identity(
             Ok(destination.with_server(server))
         })
         .collect::<Result<_, String>>()?;
+    let peer_trust_domains = identity
+        .peer_trust_domains
+        .map(|peers| {
+            peers
+                .trust_domains
+                .iter()
+                .map(|domain| {
+                    TrustDomain::new(domain)
+                        .map_err(|e| format!("peer trust domain {domain:?}: {e:#}"))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })
+        .transpose()?;
     let grant = IdentityGrant {
         namespace: Some(namespace.to_string()).filter(|n| !n.is_empty()),
         identity_ref: Some(identity.identity_ref).filter(|r| !r.is_empty()),
@@ -2246,6 +2259,7 @@ fn bind_identity(
         mtls_destinations,
         jwt_audiences: identity.jwt_audiences,
         ingress_hosts: identity.ingress_hosts,
+        peer_trust_domains,
     };
     host.bind_reserved_identity(workload_id, reservation, owner, grant)
         .map_err(|e| format!("{e:#}"))

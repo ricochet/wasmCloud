@@ -210,6 +210,7 @@ fn grant(destinations: Vec<MtlsDestination>, audiences: &[&str]) -> IdentityGran
         mtls_destinations: destinations,
         jwt_audiences: audiences.iter().map(|a| a.to_string()).collect(),
         ingress_hosts: Vec::new(),
+        peer_trust_domains: None,
     }
 }
 
@@ -1247,9 +1248,9 @@ mod federation {
     use crate::host::trust_bundle::{SpiffePeer, TrustBundle, TrustDomain};
 
     const PEER_SERVER: &str = "spiffe://peer.test/wi/server";
-    const CALLER: &str = "spiffe://acme.test/wi/caller";
+    pub(super) const CALLER: &str = "spiffe://acme.test/wi/caller";
 
-    fn ca() -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
+    pub(super) fn ca() -> (Issuer<'static, KeyPair>, CertificateDer<'static>) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1257,7 +1258,7 @@ mod federation {
         (Issuer::new(params, key), der)
     }
 
-    fn svid(
+    pub(super) fn svid(
         ca: &Issuer<'static, KeyPair>,
         id: &str,
     ) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
@@ -1277,7 +1278,11 @@ mod federation {
         )
     }
 
-    fn bundle(domain: &str, ca: &CertificateDer<'_>, jwt: Option<&EcdsaKeyPair>) -> TrustBundle {
+    pub(super) fn bundle(
+        domain: &str,
+        ca: &CertificateDer<'_>,
+        jwt: Option<&EcdsaKeyPair>,
+    ) -> TrustBundle {
         let enc = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut keys = vec![serde_json::json!({
             "kty": "EC", "use": "x509-svid",
@@ -1294,7 +1299,7 @@ mod federation {
         TrustBundle::from_spiffe_json(TrustDomain::new(domain).unwrap(), json.as_bytes()).unwrap()
     }
 
-    fn later() -> SystemTime {
+    pub(super) fn later() -> SystemTime {
         SystemTime::now() + Duration::from_secs(60)
     }
 
@@ -2240,3 +2245,6 @@ mod rotation_tests;
 
 #[path = "grant_renewal_tests.rs"]
 mod grant_renewal_tests;
+
+#[path = "peer_scope_tests.rs"]
+mod peer_scope_tests;

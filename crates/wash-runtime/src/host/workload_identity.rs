@@ -35,7 +35,7 @@ pub use lease::{Ed25519LeaseVerifier, LeaseClaims, LeaseRequest, LeaseVerifier};
 use crate::host::client_identity::RotatingClientIdentity;
 use crate::host::egress_credential::{CredentialError, EgressCredentialSource, SecretBytes};
 use crate::host::http_client::{ClientTlsConfigResolver, DestinationTls};
-use crate::host::trust_bundle::{SpiffePeer, TrustBundles};
+use crate::host::trust_bundle::{SpiffePeer, TrustBundles, TrustDomain};
 
 /// First wait after a failed issuance. Doubles, with jitter, up to
 /// [`MAX_BACKOFF`]. Also how often an expired lease is checked again.
@@ -195,6 +195,10 @@ pub struct IdentityGrant {
     /// for, picked by SNI. Requests on such a connection must route to this
     /// workload. Empty presents it on none.
     pub(crate) ingress_hosts: Vec<String>,
+    /// Peer trust domains whose callers the ingress accepts for this
+    /// workload, besides the host's own. `None` accepts every trust domain
+    /// the host holds a bundle for.
+    pub(crate) peer_trust_domains: Option<Vec<TrustDomain>>,
 }
 
 impl IdentityGrant {
@@ -224,6 +228,19 @@ impl IdentityGrant {
         &self.ingress_hosts
     }
 
+    /// Accept ingress callers only from the host's own trust domain and
+    /// these peers, however many peer bundles the host holds. Empty accepts
+    /// the host's own trust domain alone.
+    pub fn with_peer_trust_domains(mut self, trust_domains: Vec<TrustDomain>) -> Self {
+        self.peer_trust_domains = Some(trust_domains);
+        self
+    }
+
+    /// `None` when the grant does not limit ingress callers by trust domain.
+    pub fn peer_trust_domains(&self) -> Option<&[TrustDomain]> {
+        self.peer_trust_domains.as_deref()
+    }
+
     pub fn namespace(&self) -> Option<&str> {
         self.namespace.as_deref()
     }
@@ -251,6 +268,7 @@ impl IdentityGrant {
             mtls_destinations: Vec::new(),
             jwt_audiences: Vec::new(),
             ingress_hosts: Vec::new(),
+            peer_trust_domains: None,
         }
     }
 
@@ -284,6 +302,16 @@ impl IdentityGrant {
             .find(|audience| !next.jwt_audiences.contains(audience))
         {
             anyhow::bail!("the renewed grant drops JWT-SVID audience {audience}");
+        }
+        if let Some(current) = &self.peer_trust_domains {
+            let Some(next) = &next.peer_trust_domains else {
+                return Ok(());
+            };
+            if let Some(domain) = current.iter().find(|domain| !next.contains(domain)) {
+                anyhow::bail!("the renewed grant drops peer trust domain {domain}");
+            }
+        } else if next.peer_trust_domains.is_some() {
+            anyhow::bail!("the renewed grant limits peer trust domains it did not limit");
         }
         Ok(())
     }
@@ -1487,14 +1515,46 @@ impl WorkloadCredentials {
         &self,
         server_name: &str,
     ) -> Option<(String, Arc<rustls::sign::CertifiedKey>)> {
+        self.ingress_serving(server_name)
+            .map(|(_, spiffe_id, key)| (spiffe_id, key))
+    }
+
+    /// [`Self::ingress_svid`], with the workload that presents it.
+    pub(crate) fn ingress_serving(
+        &self,
+        server_name: &str,
+    ) -> Option<(String, String, Arc<rustls::sign::CertifiedKey>)> {
         let name = ingress_dns_name(server_name)?;
-        self.entries().values().find_map(|entry| {
+        self.entries().iter().find_map(|(workload_id, entry)| {
             if !entry.ingress_hosts.load().contains(&name) {
                 return None;
             }
             let svid = entry.presentable()?;
-            Some((svid.spiffe_id.clone(), Arc::clone(&svid.key)))
+            Some((
+                workload_id.clone(),
+                svid.spiffe_id.clone(),
+                Arc::clone(&svid.key),
+            ))
         })
+    }
+
+    /// Whether `workload_id`'s ingress accepts a caller from `trust_domain`:
+    /// the host's own, or one its grant lists, or any when the grant lists
+    /// none.
+    pub(crate) fn accepts_peer(&self, workload_id: &str, trust_domain: &str) -> bool {
+        let Some(entry) = self.entry(workload_id) else {
+            return false;
+        };
+        let grant = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(peers) = &grant.peer_trust_domains else {
+            return true;
+        };
+        self.inner
+            .x509_trust
+            .load()
+            .as_ref()
+            .is_some_and(|trust| trust.domain == trust_domain)
+            || peers.iter().any(|peer| peer.as_str() == trust_domain)
     }
 
     /// Wrap `inner` so each workload's X.509-SVID is presented to the

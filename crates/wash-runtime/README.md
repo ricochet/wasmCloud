@@ -283,6 +283,10 @@ use an empty `ingress_hosts` list for workloads that only present an outbound id
 The generated `MtlsDestination` also has a `server_spiffe_id` field.
 Leave the string empty to keep DNS-name verification with the host's roots,
 or set it to the SPIFFE identity the remote endpoint must present.
+Set `IdentityGrant::with_peer_trust_domains`, or the generated `WorkloadIdentity.peer_trust_domains` message,
+to accept ingress callers only from the host's own trust domain and the listed peers.
+Leave it unset to accept every trust domain the host holds a bundle for.
+Generated Rust `WorkloadIdentity` struct literals must initialize `peer_trust_domains` (or use `..Default::default()`).
 
 ### Duration configuration
 
