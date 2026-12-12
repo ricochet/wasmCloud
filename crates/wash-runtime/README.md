@@ -173,9 +173,11 @@ when serving workload identities.
 Servers without issuer support can return an unimplemented RPC status.
 Before cloning a `WorkloadCredentials` store, configure its X.509 trust domain and CA bundle with `with_x509_trust`.
 X.509 issuance fails closed without this configuration.
-The bundle used to validate issued SVIDs is fixed after setup: changing it requires a new store and host restart.
+The trust domain is fixed after setup.
+Replace the bundle used to validate issued SVIDs with `replace_x509_trust_bundle`; it applies from each workload's next issuance.
 It is separate from `trust_bundles()`, which refreshes peer-verification trust.
-Preload overlapping old and new CAs before a SPIFFE CA rollover; a new issuer CA absent from the configured bundle will fail renewal until restart.
+To roll over the SPIFFE CA, install a bundle with the old and new CAs before the issuer signs with the new one,
+and remove the old CA only after every SVID it signed has been renewed.
 Issued certificates must chain to that bundle, name the configured trust domain,
 declare `CA=false`, and carry critical digital signature key usage without CA signing permissions.
 When extended key usage is present on an issued certificate, it must allow both client and server authentication.

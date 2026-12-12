@@ -111,7 +111,7 @@ async fn issue_x509(
 ) -> anyhow::Result<SystemTime> {
     let trust = inner
         .x509_trust
-        .as_ref()
+        .load_full()
         .ok_or_else(|| anyhow::anyhow!("no X.509-SVID trust domain and bundle configured"))?;
     let requested = match inner.issuer.x509_spiffe_id(request).await? {
         Some(id) => {
@@ -141,6 +141,9 @@ async fn issue_x509(
         (csr?, der)
     };
     let svid = inner.issuer.issue_x509(request, csr.der()).await?;
+    // Verified against the bundle current when the issuer answers, which a
+    // CA rotation may have replaced during the call.
+    let trust = inner.x509_trust.load_full().unwrap_or(trust);
     let spiffe_id = trust.verify(&svid.chain)?;
     if let Some(requested) = &requested {
         anyhow::ensure!(
