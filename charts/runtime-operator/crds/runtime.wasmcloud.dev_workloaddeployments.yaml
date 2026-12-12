@@ -117,6 +117,9 @@ spec:
                     description: WorkloadSpec defines the desired state of Workload.
                     properties:
                       components:
+                        description: |-
+                          Components are keyed by name, which must be unique within the
+                          Workload, so server-side apply can own one component's fields.
                         items:
                           description: |-
                             WorkloadComponent represents a component of a workload.
@@ -375,6 +378,9 @@ spec:
                           - name
                           type: object
                         type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       environment:
                         description: |-
                           Environment, if set, scopes scheduling to Hosts whose Environment

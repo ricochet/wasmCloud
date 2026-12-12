@@ -359,7 +359,11 @@ type WorkloadSpec struct {
 	// +kubebuilder:validation:Optional
 	Environment string `json:"environment,omitempty"`
 
+	// Components are keyed by name, which must be unique within the
+	// Workload, so server-side apply can own one component's fields.
 	// +kubebuilder:validation:Optional
+	// +listType=map
+	// +listMapKey=name
 	Components []WorkloadComponent `json:"components,omitempty"`
 
 	// HostInterfaces declares the host-provided interfaces this workload needs.
