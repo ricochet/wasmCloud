@@ -1973,7 +1973,7 @@ fn jwt_audience_fan_out_is_bounded() {
         .collect();
     credentials.bind("w1", allowed).unwrap();
     assert_eq!(
-        credentials.entry("w1").unwrap().jwts.len(),
+        credentials.entry("w1").unwrap().jwts.lock().unwrap().len(),
         MAX_JWT_AUDIENCES
     );
     let mut excessive = grant(vec![], &[]);
@@ -2237,3 +2237,6 @@ async fn an_id_outside_the_trust_domain_or_not_an_id_is_never_requested() {
 
 #[path = "rotation_tests.rs"]
 mod rotation_tests;
+
+#[path = "grant_renewal_tests.rs"]
+mod grant_renewal_tests;

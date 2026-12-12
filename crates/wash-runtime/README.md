@@ -200,6 +200,9 @@ For a native start with no owner, the claim may be absent or null.
 Custom verifiers can construct this binding with `LeaseRequest::with_owner`.
 Renewals must match the owner stored at start, including its UID.
 Names and digests must match the start's grant; renewal checks the stored binding and requires a higher sequence.
+`WorkloadCredentials::renew_grant` renews the lease together with a new grant, whose lease is checked against the digests it carries.
+It applies added JWT-SVID audiences, mTLS destinations and ingress hosts at once.
+It refuses a grant that drops or changes any of them, so the workload's lease lapses instead.
 Digest order is immaterial; changing the approved set requires a new start.
 After release, the highest accepted sequence remains reserved for one hour plus 60 seconds.
 This replay-protection state is in memory and is lost when the credentials store is recreated or the host restarts.

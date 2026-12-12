@@ -12,7 +12,8 @@
 //! 2. The host admits it with the digests of the components it loaded. A digest outside the approved set refuses the
 //!    start; otherwise renewal begins, one task per credential.
 //! 3. [`WorkloadCredentials::renew_lease`] replaces the scheduling lease the
-//!    issuer is shown. Once it expires the host asks for nothing more.
+//!    issuer is shown, and [`WorkloadCredentials::renew_grant`] the whole
+//!    grant. Once the lease expires the host asks for nothing more.
 //! 4. [`WorkloadCredentials::revoke`] stops renewal and drops the material
 //!    as soon as the workload starts to stop; its mTLS destinations then
 //!    refuse connections until [`WorkloadCredentials::release`] forgets it.
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -252,6 +253,107 @@ impl IdentityGrant {
             ingress_hosts: Vec::new(),
         }
     }
+
+    fn wants_x509(&self) -> bool {
+        !self.mtls_destinations.is_empty() || !self.ingress_hosts.is_empty()
+    }
+
+    /// Refuses `next` if it drops anything this grant lets the workload use.
+    fn narrowed_by(&self, next: &Self) -> anyhow::Result<()> {
+        if let Some(d) = self
+            .mtls_destinations
+            .iter()
+            .find(|d| !next.mtls_destinations.contains(d))
+        {
+            anyhow::bail!(
+                "the renewed grant drops or changes mTLS destination {}:{}",
+                d.host,
+                d.port
+            );
+        }
+        if let Some(host) = self
+            .ingress_hosts
+            .iter()
+            .find(|host| !next.ingress_hosts.contains(host))
+        {
+            anyhow::bail!("the renewed grant drops ingress host {host}");
+        }
+        if let Some(audience) = self
+            .jwt_audiences
+            .iter()
+            .find(|audience| !next.jwt_audiences.contains(audience))
+        {
+            anyhow::bail!("the renewed grant drops JWT-SVID audience {audience}");
+        }
+        Ok(())
+    }
+}
+
+/// Check a grant's shape and put its ingress hosts in canonical form.
+fn validate_grant(grant: &mut IdentityGrant) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !grant.approved_digests.is_empty(),
+        "an identity grant needs the digests its components must have"
+    );
+    for digest in &grant.approved_digests {
+        anyhow::ensure!(
+            is_sha256_digest(digest),
+            "approved digest {digest:?} is not sha256:<64 hex>"
+        );
+    }
+    anyhow::ensure!(
+        grant.jwt_audiences.iter().all(|a| !a.is_empty()),
+        "a JWT-SVID audience cannot be empty"
+    );
+    anyhow::ensure!(
+        grant.jwt_audiences.len() <= MAX_JWT_AUDIENCES,
+        "an identity grant may name at most {MAX_JWT_AUDIENCES} JWT-SVID audiences"
+    );
+    grant.ingress_hosts = grant
+        .ingress_hosts
+        .iter()
+        .map(|host| {
+            ingress_dns_name(host)
+                .ok_or_else(|| anyhow::anyhow!("ingress host {host:?} is not an exact name"))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let mut seen = std::collections::HashSet::new();
+    for d in &grant.mtls_destinations {
+        // The first match is used, so a duplicate could unpin a server.
+        anyhow::ensure!(
+            seen.insert((d.host.as_str(), d.port)),
+            "mTLS destination {}:{} is listed twice",
+            d.host,
+            d.port
+        );
+    }
+    Ok(())
+}
+
+/// Refuses `hosts` if another workload's identity already presents one.
+/// Replicas of one identity may share a name: they present one SPIFFE ID.
+fn ingress_hosts_free(
+    entries: &HashMap<String, Arc<Entry>>,
+    workload_id: &str,
+    identity: Option<&(Option<String>, String)>,
+    hosts: &[String],
+) -> anyhow::Result<()> {
+    if hosts.is_empty() {
+        return Ok(());
+    }
+    for (other, entry) in entries {
+        if other == workload_id || entry.released() {
+            continue;
+        }
+        if identity.is_some() && entry.identity.as_ref() == identity {
+            continue;
+        }
+        let presented = entry.ingress_hosts.load();
+        if let Some(host) = hosts.iter().find(|host| presented.contains(host)) {
+            anyhow::bail!("ingress host {host} already presents workload {other}'s identity");
+        }
+    }
+    Ok(())
 }
 
 /// What the host tells the issuer about the workload it asks for.
@@ -551,8 +653,8 @@ impl rustls::sign::Signer for SvidSigner {
 struct Entry {
     host_id: String,
     owner: Option<crate::types::WorkloadOwner>,
-    /// The grant's, fixed at bind, so a handshake reads them with no lock.
-    ingress_hosts: Vec<String>,
+    /// The grant's, kept apart so a handshake reads them with no lock.
+    ingress_hosts: ArcSwap<Vec<String>>,
     /// The grant's namespace and identity_ref, when it names one.
     identity: Option<(Option<String>, String)>,
     grant: Mutex<IdentityGrant>,
@@ -561,7 +663,8 @@ struct Entry {
     presenting: ArcSwapOption<Presenting>,
     /// Cancelled by revoke, closing every connection that presented an SVID.
     revoked: tokio_util::sync::CancellationToken,
-    jwts: HashMap<String, Arc<JwtSvidSource>>,
+    /// Only grows, as a renewed grant adds audiences.
+    jwts: Mutex<HashMap<String, Arc<JwtSvidSource>>>,
     /// Set by revoke. Every store of issued material holds this lock and
     /// checks it, so an issuance that finishes after revoke stores nothing.
     released: Mutex<bool>,
@@ -618,7 +721,7 @@ impl Entry {
                 .token
                 .zeroize();
             self.presenting.store(None);
-            for jwt in self.jwts.values() {
+            for jwt in self.jwts.lock().unwrap_or_else(|e| e.into_inner()).values() {
                 jwt.current.store(None);
                 jwt.revoked.cancel();
             }
@@ -877,7 +980,8 @@ impl WorkloadCredentials {
     /// and its admit.
     ///
     /// Refused once the workload has been admitted: a running workload's grant
-    /// changes only through [`Self::renew_lease`] or a new start. Refused too
+    /// changes only through [`Self::renew_lease`], [`Self::renew_grant`] or a
+    /// new start. Refused too
     /// without a scheduling lease or approved digests.
     pub(crate) fn bind_for_host(
         &self,
@@ -906,43 +1010,7 @@ impl WorkloadCredentials {
             },
             &mut grant.scheduling_lease,
         )?;
-        anyhow::ensure!(
-            !grant.approved_digests.is_empty(),
-            "an identity grant needs the digests its components must have"
-        );
-        for digest in &grant.approved_digests {
-            anyhow::ensure!(
-                is_sha256_digest(digest),
-                "approved digest {digest:?} is not sha256:<64 hex>"
-            );
-        }
-        anyhow::ensure!(
-            grant.jwt_audiences.iter().all(|a| !a.is_empty()),
-            "a JWT-SVID audience cannot be empty"
-        );
-        anyhow::ensure!(
-            grant.jwt_audiences.len() <= MAX_JWT_AUDIENCES,
-            "an identity grant may name at most {MAX_JWT_AUDIENCES} JWT-SVID audiences"
-        );
-        let mut grant = grant;
-        grant.ingress_hosts = grant
-            .ingress_hosts
-            .iter()
-            .map(|host| {
-                ingress_dns_name(host)
-                    .ok_or_else(|| anyhow::anyhow!("ingress host {host:?} is not an exact name"))
-            })
-            .collect::<anyhow::Result<_>>()?;
-        let mut seen = std::collections::HashSet::new();
-        for d in &grant.mtls_destinations {
-            // The first match is used, so a duplicate could unpin a server.
-            anyhow::ensure!(
-                seen.insert((d.host.as_str(), d.port)),
-                "mTLS destination {}:{} is listed twice",
-                d.host,
-                d.port
-            );
-        }
+        validate_grant(&mut grant)?;
         let identity = grant
             .identity_ref
             .clone()
@@ -978,27 +1046,12 @@ impl WorkloadCredentials {
                 );
             }
         }
-        if !grant.ingress_hosts.is_empty() {
-            for (other, entry) in entries.iter() {
-                if other == workload_id || entry.released() {
-                    continue;
-                }
-                // Replicas of one identity may share a name: they present one
-                // SPIFFE ID.
-                if identity.is_some() && entry.identity == identity {
-                    continue;
-                }
-                if let Some(host) = grant
-                    .ingress_hosts
-                    .iter()
-                    .find(|host| entry.ingress_hosts.contains(host))
-                {
-                    anyhow::bail!(
-                        "ingress host {host} already presents workload {other}'s identity"
-                    );
-                }
-            }
-        }
+        ingress_hosts_free(
+            &entries,
+            workload_id,
+            identity.as_ref(),
+            &grant.ingress_hosts,
+        )?;
         let lease_expiry: LeaseExpiry = Arc::new(Mutex::new(grant.scheduling_lease.expires_at));
         let jwts = grant
             .jwt_audiences
@@ -1008,7 +1061,7 @@ impl WorkloadCredentials {
                 (audience.clone(), Arc::new(source))
             })
             .collect();
-        let ingress_hosts = grant.ingress_hosts.clone();
+        let ingress_hosts = ArcSwap::from_pointee(grant.ingress_hosts.clone());
         entries.insert(
             workload_id.to_string(),
             Arc::new(Entry {
@@ -1020,7 +1073,7 @@ impl WorkloadCredentials {
                 loaded_digests: Mutex::default(),
                 presenting: ArcSwapOption::empty(),
                 revoked: tokio_util::sync::CancellationToken::new(),
-                jwts,
+                jwts: Mutex::new(jwts),
                 released: Mutex::new(false),
                 renewal: Mutex::new(None),
                 lease_changed: Arc::default(),
@@ -1113,6 +1166,130 @@ impl WorkloadCredentials {
         })
     }
 
+    /// Replace `workload_id`'s grant with `grant`, its lease checked as
+    /// [`Self::renew_lease`] checks one.
+    ///
+    /// A grant may add JWT-SVID audiences, mTLS destinations and ingress
+    /// hosts, which take effect at once: the host starts keeping an SVID for
+    /// each new audience and presents its X.509-SVID to each new destination.
+    /// A grant that drops or changes any of them, approves digests that leave
+    /// out a loaded component, or names another namespace or identity is
+    /// refused, changing nothing, so its lease lapses rather than leaving a
+    /// narrowed grant served from the old one.
+    pub fn renew_grant(&self, workload_id: &str, mut grant: IdentityGrant) -> anyhow::Result<()> {
+        let now = SystemTime::now();
+        anyhow::ensure!(
+            !grant.scheduling_lease.token.is_empty(),
+            "the scheduling lease is empty"
+        );
+        anyhow::ensure!(
+            grant.scheduling_lease.is_current(now),
+            "the scheduling lease has already expired"
+        );
+        validate_lease_expiry(&grant.scheduling_lease, now)?;
+        validate_grant(&mut grant)?;
+        // Held throughout, so no bind or admit interleaves and new ingress
+        // hosts are checked against every other workload's.
+        let entries = self.entries();
+        let entry = entries.get(workload_id).cloned().ok_or_else(|| {
+            anyhow::anyhow!("workload {workload_id} has no identity on this host")
+        })?;
+        let added = entry.store(|| {
+            let mut current = entry.grant.lock().unwrap_or_else(|e| e.into_inner());
+            anyhow::ensure!(
+                current.namespace == grant.namespace && current.identity_ref == grant.identity_ref,
+                "the renewal names a different identity than workload {workload_id} runs as"
+            );
+            self.authenticate_lease(
+                &LeaseRequest {
+                    host_id: &entry.host_id,
+                    workload_id,
+                    owner: entry.owner.as_ref(),
+                    namespace: grant.namespace.as_deref(),
+                    identity_ref: grant.identity_ref.as_deref(),
+                    approved_digests: &grant.approved_digests,
+                },
+                &mut grant.scheduling_lease,
+            )?;
+            if let Some(previous) = current.scheduling_lease.sequence {
+                anyhow::ensure!(
+                    grant
+                        .scheduling_lease
+                        .sequence
+                        .is_some_and(|sequence| sequence > previous),
+                    "the scheduling lease sequence is stale or unsigned"
+                );
+            }
+            anyhow::ensure!(
+                grant.scheduling_lease.expires_at >= current.scheduling_lease.expires_at,
+                "the scheduling lease expires before the one it would replace"
+            );
+            if let Some(digest) = entry
+                .loaded_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|digest| !grant.approved_digests.contains(digest))
+            {
+                anyhow::bail!("the renewed grant no longer approves loaded digest {digest}");
+            }
+            current.narrowed_by(&grant)?;
+            ingress_hosts_free(
+                &entries,
+                workload_id,
+                entry.identity.as_ref(),
+                &grant.ingress_hosts,
+            )?;
+
+            let mut added = Vec::new();
+            if grant.wants_x509() && !current.wants_x509() {
+                added.push(Credential::X509);
+            }
+            let mut jwts = entry.jwts.lock().unwrap_or_else(|e| e.into_inner());
+            for audience in &grant.jwt_audiences {
+                if !jwts.contains_key(audience) {
+                    let source = JwtSvidSource::new(Arc::clone(&entry.lease_expiry));
+                    jwts.insert(audience.clone(), Arc::new(source));
+                    added.push(Credential::Jwt(audience.clone()));
+                }
+            }
+            entry
+                .ingress_hosts
+                .store(Arc::new(grant.ingress_hosts.clone()));
+            *entry.lease_expiry.lock().unwrap_or_else(|e| e.into_inner()) =
+                grant.scheduling_lease.expires_at;
+            *current = grant;
+            Ok(added)
+        })?;
+        entry.lease_changed.notify_waiters();
+
+        // A workload not yet admitted starts every credential at admit.
+        let mut renewal = entry.renewal.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tasks) = renewal.as_mut()
+            && !entry.released()
+        {
+            for credential in added {
+                debug!(workload_id, %credential, "renewed grant adds a credential");
+                tasks.push(self.spawn_renewal(&entry, workload_id, credential));
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_renewal(
+        &self,
+        entry: &Arc<Entry>,
+        workload_id: &str,
+        credential: Credential,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(renew(
+            Arc::downgrade(entry),
+            workload_id.to_string(),
+            credential,
+            Arc::downgrade(&self.inner),
+        ))
+    }
+
     /// Check the digests of what loaded for `workload_id` and start renewing
     /// its credentials. Returns `false`, doing nothing, for a workload with no
     /// grant.
@@ -1154,26 +1331,21 @@ impl WorkloadCredentials {
                      workload's identity"
                 );
             }
-            !grant.mtls_destinations.is_empty() || !grant.ingress_hosts.is_empty()
+            grant.wants_x509()
         };
         *entry
             .loaded_digests
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = loaded.iter().map(|(_, d)| d.clone()).collect();
-        let credentials = wants_x509
-            .then_some(Credential::X509)
-            .into_iter()
-            .chain(entry.jwts.keys().cloned().map(Credential::Jwt));
-        let tasks: Vec<_> = credentials
-            .map(|credential| {
-                tokio::spawn(renew(
-                    Arc::downgrade(&entry),
-                    workload_id.to_string(),
-                    credential,
-                    Arc::downgrade(&self.inner),
-                ))
-            })
-            .collect();
+        let tasks: Vec<_> = {
+            let jwts = entry.jwts.lock().unwrap_or_else(|e| e.into_inner());
+            wants_x509
+                .then_some(Credential::X509)
+                .into_iter()
+                .chain(jwts.keys().cloned().map(Credential::Jwt))
+                .map(|credential| self.spawn_renewal(&entry, workload_id, credential))
+                .collect()
+        };
         let previous = {
             // Checked under the renewal lock, which a revoke takes after
             // marking the entry, so it either sees these tasks or they see it.
@@ -1298,7 +1470,12 @@ impl WorkloadCredentials {
         audience: &str,
     ) -> Option<Arc<dyn EgressCredentialSource>> {
         let entry = self.entry(workload_id).filter(|entry| !entry.released())?;
-        let source = entry.jwts.get(audience)?.clone();
+        let source = entry
+            .jwts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(audience)?
+            .clone();
         Some(source)
     }
 
@@ -1312,7 +1489,7 @@ impl WorkloadCredentials {
     ) -> Option<(String, Arc<rustls::sign::CertifiedKey>)> {
         let name = ingress_dns_name(server_name)?;
         self.entries().values().find_map(|entry| {
-            if !entry.ingress_hosts.contains(&name) {
+            if !entry.ingress_hosts.load().contains(&name) {
                 return None;
             }
             let svid = entry.presentable()?;
